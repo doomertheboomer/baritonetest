@@ -46,17 +46,16 @@ import net.minecraft.world.level.block.state.properties.DoorHingeSide;
 import net.minecraft.world.level.block.state.properties.Half;
 import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.block.state.properties.StairsShape;
-import net.minecraft.world.level.material.FlowingFluid;
-import net.minecraft.world.level.material.Fluid;
-import net.minecraft.world.level.material.Fluids;
-import net.minecraft.world.level.material.FluidState;
-import net.minecraft.world.level.material.WaterFluid;
+import net.minecraft.world.level.material.*;
 import net.minecraft.world.level.pathfinder.PathComputationType;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Optional;
 import java.util.stream.Stream;
 
 import static baritone.api.utils.RotationUtils.DEG_TO_RAD_F;
@@ -153,15 +152,12 @@ public interface MovementHelper extends ActionCosts, Helper {
         return canWalkThroughPosition(bsi, x, y, z, state);
     }
 
-    /**
-     * if a block gets excluded here, it almost certainly needs excluding from fullyPassableBlockState too
-     */
     static Ternary canWalkThroughBlockState(BlockState state) {
         Block block = state.getBlock();
         if (block instanceof AirBlock) {
             return YES;
         }
-        if (block instanceof BaseFireBlock || block == Blocks.COBWEB || block == Blocks.END_PORTAL || block == Blocks.COCOA || block instanceof AbstractSkullBlock || block == Blocks.BUBBLE_COLUMN || block instanceof ShulkerBoxBlock || block instanceof SlabBlock || block instanceof TrapDoorBlock || block == Blocks.HONEY_BLOCK || block == Blocks.END_ROD || block == Blocks.SWEET_BERRY_BUSH || block == Blocks.WITHER_ROSE || block == Blocks.POINTED_DRIPSTONE || block instanceof AmethystClusterBlock || block instanceof AzaleaBlock) {
+        if (block instanceof BaseFireBlock || block == Blocks.COBWEB || block == Blocks.END_PORTAL || block == Blocks.COCOA || block instanceof AbstractSkullBlock || block == Blocks.BUBBLE_COLUMN || block instanceof ShulkerBoxBlock || block instanceof SlabBlock || block instanceof TrapDoorBlock || block == Blocks.HONEY_BLOCK || block == Blocks.END_ROD || block == Blocks.SWEET_BERRY_BUSH || block == Blocks.POINTED_DRIPSTONE || block instanceof AmethystClusterBlock || block instanceof AzaleaBlock) {
             return NO;
         }
         if (block == Blocks.BIG_DRIPLEAF) {
@@ -238,7 +234,7 @@ public interface MovementHelper extends ActionCosts, Helper {
             }
 
             BlockState up = bsi.get0(x, y + 1, z);
-            if (!up.getFluidState().isEmpty() || up.getBlock() instanceof WaterlilyBlock) {
+            if (!up.getFluidState().isEmpty() || up.getBlock() instanceof LilyPadBlock) {
                 return false;
             }
             return fluidState.getType() instanceof WaterFluid;
@@ -247,9 +243,6 @@ public interface MovementHelper extends ActionCosts, Helper {
         return state.isPathfindable(PathComputationType.LAND);
     }
 
-    /**
-     * stricter than canWalkThroughBlockState, so check there before adding or removing anything here
-     */
     static Ternary fullyPassableBlockState(BlockState state) {
         Block block = state.getBlock();
         if (block instanceof AirBlock) { // early return for most common case
@@ -270,11 +263,6 @@ public interface MovementHelper extends ActionCosts, Helper {
                 || block instanceof TrapDoorBlock
                 || block instanceof EndPortalBlock
                 || block instanceof SkullBlock
-                || block == Blocks.HONEY_BLOCK
-                || block == Blocks.SWEET_BERRY_BUSH
-                || block == Blocks.WITHER_ROSE
-                || block == Blocks.BIG_DRIPLEAF
-                || block instanceof AmethystClusterBlock
                 || block instanceof ShulkerBoxBlock) {
             return NO;
         }
@@ -376,7 +364,6 @@ public interface MovementHelper extends ActionCosts, Helper {
                 || (block == Blocks.MAGMA_BLOCK && !Baritone.settings().allowWalkOnMagmaBlocks.value)
                 || block == Blocks.CACTUS
                 || block == Blocks.SWEET_BERRY_BUSH
-                || block == Blocks.WITHER_ROSE
                 || block instanceof BaseFireBlock
                 || block == Blocks.END_PORTAL
                 || block == Blocks.COBWEB
@@ -431,7 +418,7 @@ public interface MovementHelper extends ActionCosts, Helper {
         if (block instanceof StairBlock) {
             return YES;
         }
-        if (isWater(state) && !isWaterloggedSolidTop(state) && !(block instanceof SlabBlock)) {
+        if (isWater(state) && !isWaterloggedSolidTop(state)) {
             return MAYBE;
         }
         if (MovementHelper.isLava(state) && Baritone.settings().assumeWalkOnLava.value) {
@@ -459,7 +446,7 @@ public interface MovementHelper extends ActionCosts, Helper {
             if (up == Blocks.LILY_PAD || up instanceof CarpetBlock) {
                 return true;
             }
-            if (MovementHelper.isFlowing(x, y, z, state, bsi) || upState.getFluidState().getType() == Fluids.FLOWING_WATER) {
+            if (MovementHelper.isFlowing(x, y, z, state, bsi) || (isWater(upState) && !upState.getFluidState().isSource())) {
                 // the only scenario in which we can walk on flowing water is if it's under still water with jesus off
                 return isWater(upState) && !Baritone.settings().assumeWalkOnWater.value;
             }
@@ -516,7 +503,7 @@ public interface MovementHelper extends ActionCosts, Helper {
 
     static boolean canUseFrostWalker(CalculationContext context, BlockState state) {
         return context.frostWalker != 0
-                && state == FrostedIceBlock.meltsInto()
+                && state == Blocks.WATER.defaultBlockState()
                 && state.getValue(LiquidBlock.LEVEL) == 0;
     }
 
@@ -524,7 +511,7 @@ public interface MovementHelper extends ActionCosts, Helper {
         boolean hasFrostWalker = hasFrostWalker(ctx);
         BlockState state = BlockStateInterface.get(ctx, pos);
         return hasFrostWalker
-                && state == FrostedIceBlock.meltsInto()
+                && state == Blocks.WATER.defaultBlockState()
                 && state.getValue(LiquidBlock.LEVEL) == 0;
     }
 
@@ -692,7 +679,7 @@ public interface MovementHelper extends ActionCosts, Helper {
      */
     static void switchToBestToolFor(IPlayerContext ctx, BlockState b, ToolSet ts, boolean preferSilkTouch) {
         if (Baritone.settings().autoTool.value && !Baritone.settings().assumeExternalAutoTool.value) {
-            ctx.player().getInventory().selected = ts.getBestSlot(b.getBlock(), preferSilkTouch);
+            ctx.player().getInventory().setSelectedSlot(ts.getBestSlot(b.getBlock(), preferSilkTouch));
         }
     }
 
@@ -750,8 +737,7 @@ public interface MovementHelper extends ActionCosts, Helper {
      * @return Whether or not the block is water
      */
     static boolean isWater(BlockState state) {
-        Fluid f = state.getFluidState().getType();
-        return f == Fluids.WATER || f == Fluids.FLOWING_WATER;
+        return state.getFluidState().getType() == Fluids.WATER;
     }
 
     /**
@@ -780,8 +766,7 @@ public interface MovementHelper extends ActionCosts, Helper {
     }
 
     static boolean isLava(BlockState state) {
-        Fluid f = state.getFluidState().getType();
-        return f == Fluids.LAVA || f == Fluids.FLOWING_LAVA;
+        return state.getFluidState().getType() == Fluids.LAVA;
     }
 
     /**

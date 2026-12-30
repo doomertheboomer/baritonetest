@@ -33,6 +33,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PaletteResize;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.phys.Vec3;
 
@@ -42,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -51,11 +53,10 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
 
     // Chunk is not synchronized, and this lock is what keeps its writers and readers apart. Packing
     // fills a chunk after the table already holds it and a block update changes one that a search
-    // may be reading, so both take the write lock, as culling does; every search, and ElytraBehavior's
-    // tick and solver, take the read lock, which also makes the last write visible to them. That
-    // includes a search that generates terrain, since the table itself is concurrent: a chunk generated
-    // or read from a region file goes in complete, and a culled one stays valid for whoever still holds
-    // it. Nothing may hold the write lock for long, because the game thread waits for it every tick.
+    // may be reading, so both take the write lock, as culling and a search that generates terrain
+    // do; every other search, and ElytraBehavior's tick and solver, take the read lock, which also
+    // makes the last write visible to them. The table itself is concurrent: a chunk generated or read
+    // from a region file goes in complete, and a culled one stays valid for whoever still holds it.
     // The one ray cast without the lock is the landing check in ElytraBehavior.setPath, on the game
     // thread, which can see a chunk that is being written and so a stale block, but nothing worse.
     public final ReentrantReadWriteLock rwl = new ReentrantReadWriteLock();
@@ -68,10 +69,11 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
     private final long seed;
     // write locked operations
     private final ExecutorService writeExecutor = Executors.newSingleThreadExecutor();
-    // path searches. could use multiple threads but i'm not sure if it would cause problems.
+    // operations that don't make changes to the chunk cache. could use multiple threads but i'm not sure if it would cause problems.
     private final ExecutorService readExecutor = Executors.newSingleThreadExecutor();
     private final ResourceKey<Level> dimension;
     final int minY;
+    private final BlockStateOctreeInterface boi;
 
     public NetherPathfinderContext(long seed, Path cache, Level world) {
         this.dimension = world.dimension();
@@ -85,16 +87,18 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
         this.maxHeight = height;
         this.context = new NetherPathfinder(seed, cache != null ? cache.toString() : null, dim, height);
         this.seed = seed;
+        this.boi = new BlockStateOctreeInterface(this);
     }
 
     public boolean hasChunk(ChunkPos pos) {
-        return this.context.hasChunkFromCaller(pos.x, pos.z);
+        return this.context.hasChunkFromCaller(pos.x(), pos.z());
     }
 
     public void queueCacheCulling(int chunkX, int chunkZ, int maxDistanceBlocks) {
         this.writeExecutor.execute(() -> {
             writeLock.lock();
             try {
+                this.boi.chunk = null;
                 this.context.cullFarChunks(chunkX, chunkZ, maxDistanceBlocks);
             } finally {
                 writeLock.unlock();
@@ -111,7 +115,9 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
             if (chunk != null) {
                 writeLock.lock();
                 try {
-                    final Chunk packed = this.context.allocateAndInsertChunk(chunk.getPos().x, chunk.getPos().z);
+                    // we might replace this chunk
+                    this.boi.chunk = null;
+                    final Chunk packed = this.context.allocateAndInsertChunk(chunk.getPos().x(), chunk.getPos().z());
                     writeChunkData(chunk, packed);
                 } finally {
                     writeLock.unlock();
@@ -126,7 +132,7 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
             // not inserting or deleting from the cache hashmap but it would still be bad for this function to race with itself
             writeLock.lock();
             try {
-                final Chunk chunk = this.context.getChunk(chunkPos.x, chunkPos.z);
+                final Chunk chunk = this.context.getChunk(chunkPos.x(), chunkPos.z());
                 if (chunk == null) return; // this shouldn't ever happen
                 event.getBlocks().forEach(pair -> {
                     BlockPos pos = pair.first().below(minY);
@@ -144,8 +150,10 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
         final BlockPos adjustedSrc = src.below(minY);
         final BlockPos adjustedDst = dst.below(minY);
         boolean generate = Baritone.settings().elytraPredictTerrain.value && this.dimension == Level.NETHER;
+        Lock l = generate ? writeLock : readLock;
+        ExecutorService exec = generate ? writeExecutor : readExecutor;
         return CompletableFuture.supplyAsync(() -> {
-            readLock.lock();
+            l.lock();
             try {
                 final PathSegment segment = this.context.pathFind(
                         adjustedSrc.getX(), adjustedSrc.getY(), adjustedSrc.getZ(),
@@ -163,9 +171,9 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
 
                 return new UnpackedSegment(UnpackedSegment.from(segment).collect().stream().map(pos -> pos.above(minY)), segment.finished);
             } finally {
-                readLock.unlock();
+                l.unlock();
             }
-        }, readExecutor);
+        }, exec);
     }
 
     /**
@@ -256,16 +264,14 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
             hitsOut[i] = hit != null;
             if (hit != null && hitPosOut != null) {
                 hitPosOut[o] = hit.x;
-                hitPosOut[o + 1] = hit.y + this.minY;
+                hitPosOut[o + 1] = hit.y;
                 hitPosOut[o + 2] = hit.z;
             }
         }
     }
 
-    public BlockStateOctreeInterface getBoi() {
-        // If we end up needing cache invalidation we can keep references in a
-        // Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()))
-        return new BlockStateOctreeInterface(this);
+    public boolean passable(int x, int y, int z) {
+        return !this.boi.get0(x, y, z);
     }
 
     public void cancel() {
@@ -292,15 +298,8 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
         return this.seed;
     }
 
-    /**
-     * Takes the read lock, waiting out a writer that has it. A writer packs one chunk or changes a few blocks and
-     * lets go, so that is a short wait. lock() could be a long one: it won't cut in front of a writer that is
-     * queued, and a writer stays queued for as long as a path search has the read lock. tryLock does cut in.
-     */
     public void acquireReadLock() {
-        while (!this.readLock.tryLock()) {
-            Thread.yield();
-        }
+        this.readLock.lock();
     }
 
     public boolean tryAcquireReadLock() {
@@ -325,7 +324,8 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
                     continue;
                 }
                 final PalettedContainer<BlockState> bsc = extendedblockstorage.getStates();
-                var palette = ((IPalettedContainer<BlockState>) bsc).getPalette();
+                IPalettedContainer<BlockState> iPalettedContainer = (IPalettedContainer<BlockState>) bsc;
+                var palette = iPalettedContainer.getPalette();
                 // Mushrooms spawn on the roof and writing them as solid will cause pages to be unnecessarily allocated.
                 // idFor can't be used because it may update the palette
                 int airId = -1;
@@ -344,7 +344,7 @@ public final class NetherPathfinderContext implements IElytraPathFinder {
                     continue;
                 }
                 // pasted from FasterWorldScanner
-                final BitStorage array = ((IPalettedContainer<BlockState>) bsc).getStorage();
+                final BitStorage array = iPalettedContainer.getStorage();
                 if (array == null) continue;
                 final long[] longArray = array.getRaw();
                 final int arraySize = array.getSize();
